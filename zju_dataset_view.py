@@ -113,13 +113,19 @@ class ZJUViewSynthDataset(Dataset):
 
         # -------- 目标视角 (target view) RGB 图像 --------
         tgt_img_path = img_paths[tgt_view]
-        # np.load 出来是 numpy 标量，也可以直接给 PIL 用，一般没问题
         tgt_img = Image.open(tgt_img_path).convert("RGB")
         tgt_img_tensor = TF.to_tensor(tgt_img)  # (3, H, W), float32 in [0,1]
 
-        # ---- 目标视角的 depth ----
-        tgt_depth = depth_maps[tgt_view].astype(np.float32)  # (H,W)
-        tgt_depth_t = torch.from_numpy(tgt_depth).unsqueeze(0)  # (1,H,W)
+        # -------- 目标视角的 depth --------
+        tgt_depth = depth_maps[tgt_view].astype(
+            np.float32)  # 可能是 (H,W) 或 (H,W,1)
+
+        # 如果是 (H,W,1) 这种，把最后一维揉掉
+        if tgt_depth.ndim == 3:
+            H, W, C = tgt_depth.shape
+            tgt_depth = tgt_depth.reshape(H, W, -1)[..., 0]  # -> (H,W)
+
+        tgt_depth_t = torch.from_numpy(tgt_depth).unsqueeze(0)  # (1, H, W)
 
         # -------- 源视角 (source views) --------
         src_imgs = []
