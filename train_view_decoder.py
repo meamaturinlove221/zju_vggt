@@ -124,7 +124,7 @@ def main():
     model = GeomViewDecoder(num_src_views=3).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
-    num_epochs = 10
+    num_epochs = 100
     global_step = 0  # 用来给 debug 图片编号
 
     for epoch in range(num_epochs):
