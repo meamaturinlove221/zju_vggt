@@ -1,5 +1,6 @@
 # train_view_decoder.py
-
+import os
+from torchvision.utils import save_image
 from zju_dataset_view import ZJUViewSynthDataset
 from view_decoder import SimpleViewDecoder
 
@@ -56,6 +57,8 @@ def main():
 
             if (step + 1) % 10 == 0:
                 avg = running_loss / 10
+                OUT_DIR = "view_decoder_vis"
+                os.makedirs(OUT_DIR, exist_ok=True)
                 print(
                     f"Epoch {epoch:02d} | Step {step+1:04d}/{len(loader):04d} "
                     f"L1={avg:.4f}"
