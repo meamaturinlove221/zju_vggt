@@ -94,78 +94,52 @@ class ZJUViewSynthDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
-    def __getitem__(self, idx):
-        sample = self.samples[idx]
+    def __getitem__(self, index):
+        # 这里你已有逻辑：算出 seq_name, frame_idx, src_cam_ids, tgt_cam_id 等
+        # 然后循环每个 src_cam_id 读图、读 depth
 
-        geom_path = sample["geom_path"]
-        tgt_view = sample["tgt_view"]
-        src_views = sample["src_views"]
-
-        data = np.load(geom_path)
-
-        # 这些 key 对应 precompute_zju_vggt_geom.py 里保存的内容
-        img_paths = data["img_paths"]        # (V,)
-        depth_maps = data["depth"]           # (V, H, W)
-        # depth_conf = data["depth_conf"]    # (V, H, W) -- 目前没用
-        # pointmap   = data["pointmap"]      # (V, H, W, 3) -- 目前没用
-        # extrinsic  = data["extrinsic"]     # (V, 4, 4)   -- 目前没用
-        # intrinsic  = data["intrinsic"]     # (V, 3, 3)   -- 目前没用
-
-        # -------- 目标视角 (target view) RGB 图像 --------
-        tgt_img_path = img_paths[tgt_view]
-        tgt_img = Image.open(tgt_img_path).convert("RGB")
-        tgt_img_tensor = TF.to_tensor(tgt_img)  # (3, H, W), float32 in [0,1]
-
-        # -------- 目标视角的 depth --------
-        tgt_depth = depth_maps[tgt_view].astype(
-            np.float32)  # 可能是 (H,W) 或 (H,W,1)
-
-        # 如果是 (H,W,1) 这种，把最后一维揉掉
-        if tgt_depth.ndim == 3:
-            H, W, C = tgt_depth.shape
-            tgt_depth = tgt_depth.reshape(H, W, -1)[..., 0]  # -> (H,W)
-
-        tgt_depth_t = torch.from_numpy(tgt_depth).unsqueeze(0)  # (1, H, W)
-
-        # -------- 源视角 (source views) --------
         src_imgs = []
         src_depths = []
+        src_pointmaps = []
 
-        for v in src_views:
-            # ----- RGB -----
-            img_path_v = img_paths[v]
-            img_v = Image.open(img_path_v).convert("RGB")
-            img_v_tensor = TF.to_tensor(img_v)  # (3, H, W)
-            src_imgs.append(img_v_tensor)
+        for cam_id in src_cam_ids:
+            # 1) 读 RGB 图
+            img_path = self._image_path(seq_name, cam_id, frame_idx)
+            img = Image.open(img_path).convert("RGB")
+            img = self.img_transform(img)           # tensor (3,H,W)
+            src_imgs.append(img)
 
-            # ----- Depth：不再走 PIL，从 numpy 直接变 torch -----
-            d = depth_maps[v]  # 预期 shape: (H, W)
-            d = d.astype(np.float32)
+            # 2) 读几何 npz
+            geom_npz = np.load(self._geom_path(seq_name, cam_id, frame_idx))
+            d = geom_npz["depth"]                  # (H_d, W_d)
+            pm = geom_npz["pointmap"]              # (H_d, W_d, 3)
 
-            d_t = torch.from_numpy(d)  # (H, W) or 其他
-            if d_t.ndim == 2:
-                # 变成 (1, H, W) 单通道
-                d_t = d_t.unsqueeze(0)
-            elif d_t.ndim > 2:
-                # 万一是 (H, W, 1, 1, 1) 之类，先揉成 (H, W, C)，再取第 0 通道
-                # 这里假设前两个维度是 H,W
-                H, W = d_t.shape[0], d_t.shape[1]
-                d_t = d_t.reshape(H, W, -1)  # (H, W, C)
-                d_t = d_t[..., 0]            # (H, W)
-                d_t = d_t.unsqueeze(0)       # (1, H, W)
+            d = torch.from_numpy(d).float().unsqueeze(0)        # (1,H_d,W_d)
+            pm = torch.from_numpy(pm).float().permute(2, 0, 1)    # (3,H_d,W_d)
 
-            src_depths.append(d_t)
+            src_depths.append(d)
+            src_pointmaps.append(pm)
 
-        # 堆成 batch：S = num_src_views
-        src_imgs = torch.stack(src_imgs, dim=0)      # (S, 3, H, W)
-        src_depths = torch.stack(src_depths, dim=0)  # (S, 1, H, W)
+        src_imgs = torch.stack(src_imgs, dim=0)            # (S,3,H,W)
+        src_depths = torch.stack(src_depths, dim=0)        # (S,1,H_d,W_d)
+        src_pointmaps = torch.stack(src_pointmaps, dim=0)  # (S,3,H_d,W_d)
 
-        return {
-            "src_imgs": src_imgs,          # (S, 3, H, W)
-            "src_depth": src_depths,       # (S, 1, H, W)
-            "tgt_img": tgt_img_tensor,     # (3, H, W)
-            "tgt_depth": tgt_depth_t,      # (1,H,W)
-            "seq": sample["seq"],
-            "tgt_view": tgt_view,
-            "src_views": np.array(src_views, dtype=np.int64),
+        # target 视角同理，假设只有一个 tgt_cam_id：
+        geom_npz_t = np.load(self._geom_path(seq_name, tgt_cam_id, frame_idx))
+        d_t = geom_npz_t["depth"]              # (H_d,W_d)
+        pm_t = geom_npz_t["pointmap"]          # (H_d,W_d,3)
+
+        d_t = torch.from_numpy(d_t).float().unsqueeze(0)        # (1,H_d,W_d)
+        pm_t = torch.from_numpy(pm_t).float().permute(2, 0, 1)    # (3,H_d,W_d)
+
+        img_t = ...  # 你原来读取 tgt_img 的逻辑
+
+        sample = {
+            "src_imgs": src_imgs,           # (S,3,H,W)
+            "src_depth": src_depths,        # (S,1,H_d,W_d)
+            "src_pointmap": src_pointmaps,  # (S,3,H_d,W_d)
+            "tgt_img": img_t,               # (3,H,W)
+            "tgt_depth": d_t,               # (1,H_d,W_d)
+            "tgt_pointmap": pm_t,           # (3,H_d,W_d) 先留着，以后可能会用
         }
+        return sampledef

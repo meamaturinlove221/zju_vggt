@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
 from zju_dataset_view import ZJUViewSynthDataset
-from view_decoder import SimpleViewDecoder
+from view_decoder import SimpleViewDecoder, GeomViewDecoder
 
 
 # 数据根目录
@@ -121,7 +121,7 @@ def main():
 
     # 2) 模型 & 优化器
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SimpleViewDecoder().to(device)
+    model = GeomViewDecoder(num_src_views=3).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
     num_epochs = 10
@@ -132,14 +132,14 @@ def main():
         running_loss = 0.0
 
         for step, batch in enumerate(loader):
-            src_imgs = batch["src_imgs"].to(device)    # (B,S,3,H,W)
-            # (B,S,1,Hd,Wd) — 目前 decoder 里没用到
-            src_depth = batch["src_depth"].to(device)
-            tgt_img = batch["tgt_img"].to(device)      # (B,3,H,W)
-            tgt_depth = batch["tgt_depth"].to(device)  # (B,1,Hd,Wd)
+            src_imgs = batch["src_imgs"].to(device)         # (B,S,3,H,W)
+            src_depth = batch["src_depth"].to(device)       # (B,S,1,Hd,Wd)
+            src_pointmap = batch["src_pointmap"].to(device)  # (B,S,3,Hd,Wd)
 
-            # 前向
-            pred = model(src_imgs, src_depth)          # (B,3,H,W)
+            tgt_img = batch["tgt_img"].to(device)           # (B,3,H,W)
+            tgt_depth = batch["tgt_depth"].to(device)       # (B,1,Hd,Wd)
+
+            pred = model(src_imgs, src_depth, src_pointmap)  # ← 新接口 (B,3,H,W)
 
             # --- 确保 depth 的分辨率和 pred 对齐 ---
             Hd, Wd = tgt_depth.shape[-2:]
@@ -192,6 +192,13 @@ def main():
                             out_dir, f"ep{epoch:02d}_st{global_step:05d}.png"),
                         nrow=2,
                     )
+        # 每个 epoch 结束后，加在 print 下面
+        ckpt_dir = "checkpoints_view_decoder"
+        os.makedirs(ckpt_dir, exist_ok=True)
+        torch.save(
+            model.state_dict(),
+            os.path.join(ckpt_dir, f"viewdec_epoch{epoch:02d}.pth")
+        )
 
         # 每个 epoch 结束打印一次
         print(f"[Epoch {epoch:02d}] last batch L1 = {loss.item():.4f}")

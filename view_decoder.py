@@ -127,3 +127,115 @@ class SimpleViewDecoder(nn.Module):
         x = self.dec2(x)   # (B, 3, H, W), [0,1]
 
         return x
+
+
+class GeomViewDecoder(nn.Module):
+    """
+    一个简单的几何增强版 view decoder：
+    输入：
+      - src_imgs: (B, S, 3, H, W)
+      - src_depth: (B, S, 1, H_d, W_d)
+      - src_pointmap: (B, S, 3, H_d, W_d)   # VGGT 的 XYZ
+    输出：
+      - pred_img: (B, 3, H, W)
+    """
+
+    def __init__(self, num_src_views=3, base_channels=64):
+        super().__init__()
+        self.num_src_views = num_src_views
+        self.base_channels = base_channels
+
+        # 输入通道 = S*(RGB 3 + depth 1 + point 3) = S*7
+        in_ch = num_src_views * 7
+
+        # 一个简单的 U-Net-ish 结构
+        self.enc1 = nn.Sequential(
+            nn.Conv2d(in_ch, base_channels, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels, base_channels, 3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.enc2 = nn.Sequential(
+            nn.Conv2d(base_channels, base_channels *
+                      2, 3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels * 2, base_channels * 2, 3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.enc3 = nn.Sequential(
+            nn.Conv2d(base_channels * 2, base_channels *
+                      4, 3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels * 4, base_channels * 4, 3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+
+        self.dec2 = nn.Sequential(
+            nn.Conv2d(base_channels * 4 + base_channels *
+                      2, base_channels * 2, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels * 2, base_channels * 2, 3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.dec1 = nn.Sequential(
+            nn.Conv2d(base_channels * 2 + base_channels,
+                      base_channels, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels, base_channels, 3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+
+        self.out_conv = nn.Conv2d(base_channels, 3, 3, padding=1)
+
+    def forward(self, src_imgs, src_depth, src_pointmap):
+        """
+        src_imgs: (B,S,3,H,W)
+        src_depth: (B,S,1,Hd,Wd)
+        src_pointmap: (B,S,3,Hd,Wd)
+        """
+        B, S, C, H, W = src_imgs.shape
+        assert S == self.num_src_views, f"num_src_views mismatch: got {S}, expect {self.num_src_views}"
+
+        # 把 depth / pointmap resize 到 RGB 分辨率
+        _, _, _, Hd, Wd = src_depth.shape
+        if (Hd, Wd) != (H, W):
+            src_depth = F.interpolate(
+                src_depth.reshape(B * S, 1, Hd, Wd),
+                size=(H, W),
+                mode="nearest",
+            ).reshape(B, S, 1, H, W)
+
+        _, _, _, Hp, Wp = src_pointmap.shape
+        if (Hp, Wp) != (H, W):
+            src_pointmap = F.interpolate(
+                src_pointmap.reshape(B * S, 3, Hp, Wp),
+                size=(H, W),
+                mode="nearest",
+            ).reshape(B, S, 3, H, W)
+
+        # 沿着视角维度展开到通道
+        imgs = src_imgs.reshape(B, S * 3, H, W)          # (B, 3S, H, W)
+        depth = src_depth.reshape(B, S * 1, H, W)        # (B, 1S, H, W)
+        points = src_pointmap.reshape(B, S * 3, H, W)    # (B, 3S, H, W)
+
+        x = torch.cat([imgs, depth, points], dim=1)      # (B, S*7, H, W)
+
+        # 编码
+        x1 = self.enc1(x)                # (B, C, H, W)
+        x2 = self.enc2(x1)               # (B, 2C, H/2, W/2)
+        x3 = self.enc3(x2)               # (B, 4C, H/4, W/4)
+
+        # 解码 + skip connection
+        x_up2 = F.interpolate(x3, scale_factor=2,
+                              mode="bilinear", align_corners=False)
+        x_up2 = torch.cat([x_up2, x2], dim=1)
+        x_up2 = self.dec2(x_up2)         # (B,2C,H/2,W/2)
+
+        x_up1 = F.interpolate(x_up2, scale_factor=2,
+                              mode="bilinear", align_corners=False)
+        x_up1 = torch.cat([x_up1, x1], dim=1)
+        x_up1 = self.dec1(x_up1)         # (B,C,H,W)
+
+        out = self.out_conv(x_up1)       # (B,3,H,W)
+        out = torch.sigmoid(out)         # 映射到 [0,1]，方便和 0~1 归一化的图像比
+        return out
