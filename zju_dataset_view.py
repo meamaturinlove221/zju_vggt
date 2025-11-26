@@ -117,6 +117,10 @@ class ZJUViewSynthDataset(Dataset):
         tgt_img = Image.open(tgt_img_path).convert("RGB")
         tgt_img_tensor = TF.to_tensor(tgt_img)  # (3, H, W), float32 in [0,1]
 
+        # ---- 目标视角的 depth ----
+        tgt_depth = depth_maps[tgt_view].astype(np.float32)  # (H,W)
+        tgt_depth_t = torch.from_numpy(tgt_depth).unsqueeze(0)  # (1,H,W)
+
         # -------- 源视角 (source views) --------
         src_imgs = []
         src_depths = []
@@ -154,6 +158,7 @@ class ZJUViewSynthDataset(Dataset):
             "src_imgs": src_imgs,          # (S, 3, H, W)
             "src_depth": src_depths,       # (S, 1, H, W)
             "tgt_img": tgt_img_tensor,     # (3, H, W)
+            "tgt_depth": tgt_depth_t,      # (1,H,W)
             "seq": sample["seq"],
             "tgt_view": tgt_view,
             "src_views": np.array(src_views, dtype=np.int64),
