@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
 from zju_dataset_view import ZJUViewSynthDataset
-from view_decoder import SimpleViewDecoder, GeomViewDecoder
+from view_decoder import SimpleViewDecoder
 
 
 # 数据根目录
@@ -121,7 +121,7 @@ def main():
 
     # 2) 模型 & 优化器
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = GeomViewDecoder(num_src_views=3).to(device)
+    model = SimpleViewDecoder().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
     num_epochs = 100
