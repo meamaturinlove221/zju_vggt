@@ -107,7 +107,7 @@ def main():
     dataset = ZJUViewSynthDataset(
         ZJU_ROOT,
         ["CoreView_390"],
-        num_src_views=3,
+        num_src_views=1,
     )
 
     # Windows 下先用 num_workers=0，确认没问题再加
@@ -124,7 +124,7 @@ def main():
     model = SimpleViewDecoder().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
-    num_epochs = 100
+    num_epochs = 30
     global_step = 0  # 用来给 debug 图片编号
 
     for epoch in range(num_epochs):
