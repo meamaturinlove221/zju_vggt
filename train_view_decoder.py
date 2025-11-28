@@ -51,16 +51,18 @@ def save_debug(pred, tgt, step, out_dir="debug_vis"):
     )
 
 
-# -------- 损失函数：前景高权重、背景低权重 --------
-def compute_fg_bg_loss(pred, tgt_img, tgt_depth):
+# -------- 损失函数：前景高权重、背景低权重，并用 depth_conf 加权 --------
+def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf=None):
     """
     pred, tgt_img: (B,3,H,W)，[0,1]
-    tgt_depth: (B,1,H,W)，>0 表示有几何，0 表示无效
+    tgt_depth:     (B,1,H,W)，>0 表示有几何
+    tgt_depth_conf:(B,1,H,W) 或 None，几何置信度（来自 depth_conf）
 
     做法：
       1. 每张图单独处理；
-      2. 在 valid depth 里面按“越近越像前景”的直觉，取前 30% 的近距离像素当前景；
-      3. 前景 L1 权重 = 1.0，背景 L1 权重 = 0.1。
+      2. 在 valid depth 中取“最近 30%”当前景；
+      3. 前景权重 1.0，背景权重 0.1；
+      4. 如果提供 depth_conf，则在前/背景 loss 里乘以 conf（min-max 归一化）。
     """
     device = pred.device
     B, C, H, W = pred.shape
@@ -70,8 +72,26 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth):
     total_loss = torch.tensor(0.0, device=device)
 
     for b in range(B):
-        depth_b = tgt_depth[b, 0]  # (H,W)
+        depth_b = tgt_depth[b, 0]   # (H,W)
         valid = depth_b > 0
+
+        # 如果有 conf，就把 conf 也加工一下
+        if tgt_depth_conf is not None:
+            conf_b = tgt_depth_conf[b, 0]   # (H,W)
+            # 只在 valid 像素上归一化到 [0,1]
+            valid_conf = valid & (conf_b > 0)
+            if valid_conf.sum() > 0:
+                conf_valid_vals = conf_b[valid_conf]
+                c_min = conf_valid_vals.min()
+                c_max = conf_valid_vals.max()
+                if c_max > c_min:
+                    conf_norm = (conf_b - c_min) / (c_max - c_min)
+                else:
+                    conf_norm = torch.ones_like(conf_b)
+            else:
+                conf_norm = torch.ones_like(conf_b)
+        else:
+            conf_norm = torch.ones_like(depth_b)
 
         # 如果这一张图没有有效 depth，就退化成普通 L1
         if valid.sum() == 0:
@@ -82,21 +102,26 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth):
         d_min = depth_valid.min()
         d_max = depth_valid.max()
 
-        # 取“最浅 30%”当前景（越靠近相机）
+        # 取“最浅 30%”当前景
         thresh = d_min + 0.3 * (d_max - d_min)
 
-        fg_mask = (depth_b <= thresh) & valid   # 前景
-        bg_mask = valid & (~fg_mask)           # 背景（有几何但比较远）
+        fg_mask = (depth_b <= thresh) & valid
+        bg_mask = valid & (~fg_mask)
 
-        fg = fg_mask.float().unsqueeze(0)      # (1,H,W)
-        bg = bg_mask.float().unsqueeze(0)      # (1,H,W)
+        fg = fg_mask.float().unsqueeze(0)          # (1,H,W)
+        bg = bg_mask.float().unsqueeze(0)          # (1,H,W)
+        w_conf = conf_norm.unsqueeze(0)            # (1,H,W)
 
-        diff_b = diff[b]                       # (3,H,W)
+        diff_b = diff[b]                           # (3,H,W)
 
-        fg_loss = (diff_b * fg).sum() / (fg.sum() * C + eps)
-        bg_loss = (diff_b * bg).sum() / (bg.sum() * C + eps)
+        # 前景：乘以前景 mask 和 conf
+        fg_weight = fg * w_conf
+        fg_loss = (diff_b * fg_weight).sum() / (fg_weight.sum() * C + eps)
 
-        # 前景权重大，背景权重小
+        # 背景：同样乘 conf，权重再缩小一点
+        bg_weight = bg * w_conf
+        bg_loss = (diff_b * bg_weight).sum() / (bg_weight.sum() * C + eps)
+
         total_loss = total_loss + (1.0 * fg_loss + 0.1 * bg_loss)
 
     return total_loss / B
@@ -107,15 +132,14 @@ def main():
     dataset = ZJUViewSynthDataset(
         ZJU_ROOT,
         ["CoreView_390"],
-        num_src_views=1,
+        num_src_views=1,   # 先用 1 视角调通；以后可以改成 2、3
     )
 
-    # Windows 下先用 num_workers=0，确认没问题再加
     loader = DataLoader(
         dataset,
         batch_size=2,
         shuffle=True,
-        num_workers=0,
+        num_workers=0,     # Windows 先用 0，稳定了再加
         pin_memory=True,
     )
 
@@ -124,7 +148,7 @@ def main():
     model = SimpleViewDecoder().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
-    num_epochs = 150
+    num_epochs = 30
     global_step = 0  # 用来给 debug 图片编号
 
     for epoch in range(num_epochs):
@@ -132,33 +156,31 @@ def main():
         running_loss = 0.0
 
         for step, batch in enumerate(loader):
-            if step == 0:
-                print("src_imgs", batch["src_imgs"].shape)
-                print("src_depth", batch["src_depth"].shape)
-                print("src_pointmap", batch["src_pointmap"].shape)
-                print("tgt_img", batch["tgt_img"].shape)
-                print("tgt_depth", batch["tgt_depth"].shape)
-            src_imgs = batch["src_imgs"].to(device)         # (B,S,3,H,W)
-            src_depth = batch["src_depth"].to(device)       # (B,S,1,Hd,Wd)
+            src_imgs = batch["src_imgs"].to(device)          # (B,S,3,H,W)
+            src_depth = batch["src_depth"].to(device)        # (B,S,1,Hd,Wd)
             src_pointmap = batch["src_pointmap"].to(device)  # (B,S,3,Hd,Wd)
 
-            tgt_img = batch["tgt_img"].to(device)           # (B,3,H,W)
-            tgt_depth = batch["tgt_depth"].to(device)       # (B,1,Hd,Wd)
+            tgt_img = batch["tgt_img"].to(device)            # (B,3,H,W)
+            tgt_depth = batch["tgt_depth"].to(device)        # (B,1,Hd,Wd)
+            tgt_depth_conf = batch["tgt_depth_conf"].to(device)  # (B,1,Hd,Wd)
 
-            pred = model(src_imgs, src_depth, src_pointmap)  # ← 新接口 (B,3,H,W)
+            pred = model(src_imgs, src_depth, src_pointmap)  # (B,3,H,W)
 
-            # --- 确保 depth 的分辨率和 pred 对齐 ---
+            # --- 确保 depth / depth_conf 的分辨率和 pred 对齐 ---
             Hd, Wd = tgt_depth.shape[-2:]
             H, W = pred.shape[-2:]
             if (Hd, Wd) != (H, W):
                 tgt_depth = F.interpolate(
-                    tgt_depth, size=(H, W), mode="nearest"
+                    tgt_depth, size=(H, W), mode="nearest")
+                tgt_depth_conf = F.interpolate(
+                    tgt_depth_conf, size=(H, W),
+                    mode="bilinear", align_corners=False
                 )
 
-            # --- 前景加权 L1 损失 ---
-            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth)
+            # --- 前景加权 L1 损失 + depth_conf 权重 ---
+            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf)
 
-            # debug：看一下输出范围
+            # debug：看一下输出范围（只在 epoch 0 的前几步看一下）
             if epoch == 0 and step < 3:
                 print(
                     f"[debug] step {step} "
@@ -187,7 +209,7 @@ def main():
                 with torch.no_grad():
                     save_debug(pred, tgt_img, global_step)
 
-                    # 顺便也存一份“未经拉伸”的原始对比图，方便做对照
+                    # 顺便也存一份“未经拉伸”的原始对比图
                     out_dir = "view_decoder_vis_raw"
                     os.makedirs(out_dir, exist_ok=True)
                     pred_vis = pred[0].clamp(0, 1)
@@ -195,10 +217,12 @@ def main():
                     save_image(
                         torch.stack([pred_vis, tgt_vis], dim=0),
                         os.path.join(
-                            out_dir, f"ep{epoch:02d}_st{global_step:05d}.png"),
+                            out_dir, f"ep{epoch:02d}_st{global_step:05d}.png"
+                        ),
                         nrow=2,
                     )
-        # 每个 epoch 结束后，加在 print 下面
+
+        # 每个 epoch 结束后存 ckpt
         ckpt_dir = "checkpoints_view_decoder"
         os.makedirs(ckpt_dir, exist_ok=True)
         torch.save(
@@ -206,10 +230,8 @@ def main():
             os.path.join(ckpt_dir, f"viewdec_epoch{epoch:02d}.pth")
         )
 
-        # 每个 epoch 结束打印一次
         print(f"[Epoch {epoch:02d}] last batch L1 = {loss.item():.4f}")
 
 
 if __name__ == "__main__":
-    # Windows 默认就是 spawn，一般不需要手动 set_start_method
     main()
