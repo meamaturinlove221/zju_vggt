@@ -124,7 +124,7 @@ def main():
     model = SimpleViewDecoder().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
-    num_epochs = 30
+    num_epochs = 150
     global_step = 0  # 用来给 debug 图片编号
 
     for epoch in range(num_epochs):
@@ -132,6 +132,12 @@ def main():
         running_loss = 0.0
 
         for step, batch in enumerate(loader):
+            if step == 0:
+                print("src_imgs", batch["src_imgs"].shape)
+                print("src_depth", batch["src_depth"].shape)
+                print("src_pointmap", batch["src_pointmap"].shape)
+                print("tgt_img", batch["tgt_img"].shape)
+                print("tgt_depth", batch["tgt_depth"].shape)
             src_imgs = batch["src_imgs"].to(device)         # (B,S,3,H,W)
             src_depth = batch["src_depth"].to(device)       # (B,S,1,Hd,Wd)
             src_pointmap = batch["src_pointmap"].to(device)  # (B,S,3,Hd,Wd)

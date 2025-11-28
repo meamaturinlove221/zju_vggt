@@ -72,7 +72,7 @@ class SimpleViewDecoder(nn.Module):
         # ---------- 把 depth / pointmap resize 到 RGB 的分辨率 ----------
         if (H_d, W_d) != (H, W):
             depth = F.interpolate(depth, size=(H, W),
-                                  mode="bilinear", align_corners=False)
+                                  mode="nearest")
             pm = F.interpolate(pm, size=(H, W),
                                mode="bilinear", align_corners=False)
 
