@@ -70,17 +70,14 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf=None):
     eps = 1e-6
 
     total_loss = torch.tensor(0.0, device=device)
-    tgt_conf = batch["tgt_conf"].to(device)    # (B,1,Hd,Wd)
 
     for b in range(B):
-        depth_b = tgt_depth[b, 0]   # (H,W)
-        conf_b = tgt_conf[b, 0]              # (H,W)
+        depth_b = tgt_depth[b, 0]       # (H,W)
         valid = depth_b > 0
 
-        # 如果有 conf，就把 conf 也加工一下
+        # 默认 conf = 1；如果有 depth_conf，则做一次归一化
         if tgt_depth_conf is not None:
             conf_b = tgt_depth_conf[b, 0]   # (H,W)
-            # 只在 valid 像素上归一化到 [0,1]
             valid_conf = valid & (conf_b > 0)
             if valid_conf.sum() > 0:
                 conf_valid_vals = conf_b[valid_conf]
@@ -91,7 +88,7 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf=None):
                 else:
                     conf_norm = torch.ones_like(conf_b)
             else:
-                conf_norm = torch.ones_like(conf_b)
+                conf_norm = torch.ones_like(depth_b)
         else:
             conf_norm = torch.ones_like(depth_b)
 
@@ -107,22 +104,31 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf=None):
         # 取“最浅 30%”当前景
         thresh = d_min + 0.3 * (d_max - d_min)
 
-        fg_mask = (depth_b <= thresh) & valid
+        fg_mask = (depth_b <= thresh) & valid   # 人体 + 近处物体
         bg_mask = valid & (~fg_mask)
 
-        fg = fg_mask.float().unsqueeze(0) * conf_b.unsqueeze(0)   # (1,H,W)
-        bg = bg_mask.float().unsqueeze(0) * conf_b.unsqueeze(0)        # (1,H,W)
-        w_conf = conf_norm.unsqueeze(0)            # (1,H,W)
+        # 前景 / 背景 mask + conf 权重
+        conf_norm = conf_norm.clamp(min=0.0)
+        fg = fg_mask.float().unsqueeze(0) * conf_norm.unsqueeze(0)  # (1,H,W)
+        bg = bg_mask.float().unsqueeze(0) * conf_norm.unsqueeze(0)  # (1,H,W)
 
-        diff_b = diff[b]                           # (3,H,W)
+        diff_b = diff[b]  # (3,H,W)
 
-        # 前景：乘以前景 mask 和 conf
-        fg_loss = (diff_b * fg).sum() / (fg.sum() * C + eps)
-        bg_loss = (diff_b * bg).sum() / (bg.sum() * C + eps)
+        if fg.sum() > 0:
+            fg_loss = (diff_b * fg).sum() / (fg.sum() * C + eps)
+        else:
+            fg_loss = diff_b.mean()
 
+        if bg.sum() > 0:
+            bg_loss = (diff_b * bg).sum() / (bg.sum() * C + eps)
+        else:
+            bg_loss = diff_b.mean()
+
+        # 前景 1.0，背景 0.1
         total_loss = total_loss + (1.0 * fg_loss + 0.1 * bg_loss)
 
     return total_loss / B
+
 
 
 def main():
@@ -166,21 +172,21 @@ def main():
 
             # --- 确保 depth / depth_conf 的分辨率和 pred 对齐 ---
             Hd, Wd = tgt_depth.shape[-2:]
-            H, W = pred.shape[-2:]
+            H, W   = pred.shape[-2:]
             if (Hd, Wd) != (H, W):
+                # depth 用最近邻缩放到和 RGB 一样大
                 tgt_depth = F.interpolate(
-                    tgt_depth, size=(H, W), mode="nearest")
+                    tgt_depth, size=(H, W), mode="nearest"
+                )
+                # depth_conf 用双线性插值，对应语义上“平滑一点的置信度热图”
                 tgt_depth_conf = F.interpolate(
                     tgt_depth_conf, size=(H, W),
-                    mode="bilinear", align_corners=False
-                    tgt_depth=F.interpolate(
-                        tgt_depth, size=(H, W), mode="nearest")
-                    tgt_conf=F.interpolate(
-                        tgt_conf,  size=(H, W), mode="nearest")
+                    mode="bilinear", align_corners=False,
                 )
 
             # --- 前景加权 L1 损失 + depth_conf 权重 ---
-            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_conf)
+            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf)
+
 
             # debug：看一下输出范围（只在 epoch 0 的前几步看一下）
             if epoch == 0 and step < 3:

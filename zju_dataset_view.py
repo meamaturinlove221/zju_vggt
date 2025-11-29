@@ -109,15 +109,16 @@ class ZJUViewSynthDataset(Dataset):
             src_pointmaps.append(pm_t)
             src_confs.append(c_t)
 
-        src_imgs = torch.stack(src_imgs, dim=0)            # (S,3,H,W)
-        src_depths = torch.stack(src_depths, dim=0)        # (S,1,Hd,Wd)
-        src_pointmaps = torch.stack(src_pointmaps, dim=0)  # (S,3,Hd,Wd)
-        src_confs = torch.stack(src_confs, dim=0)          # (S,1,Hd,Wd)
+        # ---------- 把 list 转成 tensor ----------
+        src_imgs = torch.stack(src_imgs, dim=0)         # (S,3,H,W)
+        src_depths = torch.stack(src_depths, dim=0)       # (S,1,Hd,Wd)
+        src_pointmaps = torch.stack(src_pointmaps, dim=0)    # (S,3,Hd,Wd)
+        src_confs = torch.stack(src_confs, dim=0)        # (S,1,Hd,Wd)
 
         # --------- target ----------
         img_path_t = self._resolve_img_path(img_paths[tgt_id])
         img_tgt = Image.open(img_path_t).convert("RGB")
-        tgt_img = TF.to_tensor(img_tgt)                    # (3,H,W)
+        tgt_img = TF.to_tensor(img_tgt)                   # (3,H,W)
 
         # (Hd,Wd) or (Hd,Wd,1)
         d_t = depth[tgt_id]
@@ -130,23 +131,19 @@ class ZJUViewSynthDataset(Dataset):
             c_t = c_t[..., 0]
 
         tgt_depth = torch.from_numpy(d_t).float().unsqueeze(0)      # (1,Hd,Wd)
-        tgt_conf = torch.from_numpy(c_t).float().unsqueeze(0)       # (1,Hd,Wd)
-        tgt_pointmap = torch.from_numpy(pm_t).float().permute(2, 0, 1)
-        conf_all = data["depth_conf"]   # (V, Hd, Wd)
+        tgt_conf = torch.from_numpy(c_t).float().unsqueeze(0)      # (1,Hd,Wd)
+        tgt_pointmap = torch.from_numpy(
+            pm_t).float().permute(2, 0, 1)  # (3,Hd,Wd)
 
-        # target 视角
-        conf_t = conf_all[tgt_v]        # (Hd, Wd)
-        conf_t = torch.from_numpy(conf_t).float().unsqueeze(0)   # (1,Hd,Wd)
         sample = {
-            "src_imgs": src_imgs,                # (S,3,H,W)
-            "src_depth": src_depths,             # (S,1,Hd,Wd)
-            "src_pointmap": src_pointmaps,       # (S,3,Hd,Wd)
-            "src_depth_conf": src_confs,         # (S,1,Hd,Wd)
-            "tgt_img": tgt_img,                  # (3,H,W)
-            "tgt_depth": tgt_depth,              # (1,Hd,Wd)
-            "tgt_depth_conf": tgt_conf,          # (1,Hd,Wd)
-            "tgt_pointmap": tgt_pointmap,        # (3,Hd,Wd)
+            "src_imgs":        src_imgs,        # (S,3,H,W)
+            "src_depth":       src_depths,      # (S,1,Hd,Wd)
+            "src_pointmap":    src_pointmaps,   # (S,3,Hd,Wd)
+            "src_depth_conf":  src_confs,       # (S,1,Hd,Wd)
 
-            "tgt_conf": tgt_conf,                # (1,Hd,Wd)
+            "tgt_img":         tgt_img,         # (3,H,W)
+            "tgt_depth":       tgt_depth,       # (1,Hd,Wd)
+            "tgt_depth_conf":  tgt_conf,        # (1,Hd,Wd)
+            "tgt_pointmap":    tgt_pointmap,    # (3,Hd,Wd)
         }
         return sample
