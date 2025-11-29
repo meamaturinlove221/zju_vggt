@@ -103,3 +103,63 @@ class SimpleViewDecoder(nn.Module):
         pred = (rgb * w).sum(dim=1)                       # (B,3,H,W)
 
         return pred
+
+class BiggerViewDecoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        in_ch = 3 + 1 + 3   # RGB + depth + pointmap
+
+        def conv_block(cin, cout):
+            return nn.Sequential(
+                nn.Conv2d(cin, cout, 3, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(cout, cout, 3, padding=1),
+                nn.ReLU(inplace=True),
+            )
+
+        self.enc1 = conv_block(in_ch, 64)
+        self.enc2 = conv_block(64, 128)
+
+        self.enc3 = conv_block(128, 128)
+
+        self.dec1 = conv_block(128, 64)
+        self.out_conv = nn.Sequential(
+            nn.Conv2d(64, 3, 3, padding=1),
+            nn.Sigmoid(),
+        )
+
+    def forward_single_view(self, imgs, depth, pm):
+        # imgs:  (B*S,3,H,W)
+        # depth: (B*S,1,H,W)
+        # pm:    (B*S,3,H,W)
+        x = torch.cat([imgs, depth, pm], dim=1)   # (B*S,7,H,W)
+        x = self.enc1(x)
+        x = self.enc2(x)
+        x = self.enc3(x)
+        x = self.dec1(x)
+        out = self.out_conv(x)
+        return out
+
+    def forward(self, src_imgs, src_depth, src_pointmap):
+        B, S, C, H, W = src_imgs.shape
+        if src_depth.dim() != 5:
+            raise ValueError(f"src_depth 形状不对: {src_depth.shape}")
+        if src_pointmap.dim() != 5:
+            raise ValueError(f"src_pointmap 形状不对: {src_pointmap.shape}")
+
+        _, _, _, Hd, Wd = src_depth.shape
+
+        imgs  = src_imgs.reshape(B * S, C, H, W)
+        depth = src_depth.reshape(B * S, 1, Hd, Wd)
+        pm    = src_pointmap.reshape(B * S, 3, Hd, Wd)
+
+        if (Hd, Wd) != (H, W):
+            depth = F.interpolate(depth, size=(H, W),
+                                  mode="bilinear", align_corners=False)
+            pm = F.interpolate(pm, size=(H, W),
+                               mode="bilinear", align_corners=False)
+
+        out = self.forward_single_view(imgs, depth, pm)  # (B*S,3,H,W)
+        out = out.view(B, S, 3, H, W)
+        pred = out.mean(dim=1)
+        return pred

@@ -132,7 +132,11 @@ class ZJUViewSynthDataset(Dataset):
         tgt_depth = torch.from_numpy(d_t).float().unsqueeze(0)      # (1,Hd,Wd)
         tgt_conf = torch.from_numpy(c_t).float().unsqueeze(0)       # (1,Hd,Wd)
         tgt_pointmap = torch.from_numpy(pm_t).float().permute(2, 0, 1)
+        conf_all = data["depth_conf"]   # (V, Hd, Wd)
 
+        # target 视角
+        conf_t = conf_all[tgt_v]        # (Hd, Wd)
+        conf_t = torch.from_numpy(conf_t).float().unsqueeze(0)   # (1,Hd,Wd)
         sample = {
             "src_imgs": src_imgs,                # (S,3,H,W)
             "src_depth": src_depths,             # (S,1,Hd,Wd)
@@ -142,5 +146,7 @@ class ZJUViewSynthDataset(Dataset):
             "tgt_depth": tgt_depth,              # (1,Hd,Wd)
             "tgt_depth_conf": tgt_conf,          # (1,Hd,Wd)
             "tgt_pointmap": tgt_pointmap,        # (3,Hd,Wd)
+
+            "tgt_conf": tgt_conf,                # (1,Hd,Wd)
         }
         return sample

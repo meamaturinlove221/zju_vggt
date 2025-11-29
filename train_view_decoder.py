@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
 from zju_dataset_view import ZJUViewSynthDataset
-from view_decoder import SimpleViewDecoder
+from view_decoder import BiggerViewDecoder
 
 
 # 数据根目录
@@ -70,9 +70,11 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf=None):
     eps = 1e-6
 
     total_loss = torch.tensor(0.0, device=device)
+    tgt_conf = batch["tgt_conf"].to(device)    # (B,1,Hd,Wd)
 
     for b in range(B):
         depth_b = tgt_depth[b, 0]   # (H,W)
+        conf_b = tgt_conf[b, 0]              # (H,W)
         valid = depth_b > 0
 
         # 如果有 conf，就把 conf 也加工一下
@@ -108,19 +110,15 @@ def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf=None):
         fg_mask = (depth_b <= thresh) & valid
         bg_mask = valid & (~fg_mask)
 
-        fg = fg_mask.float().unsqueeze(0)          # (1,H,W)
-        bg = bg_mask.float().unsqueeze(0)          # (1,H,W)
+        fg = fg_mask.float().unsqueeze(0) * conf_b.unsqueeze(0)   # (1,H,W)
+        bg = bg_mask.float().unsqueeze(0) * conf_b.unsqueeze(0)        # (1,H,W)
         w_conf = conf_norm.unsqueeze(0)            # (1,H,W)
 
         diff_b = diff[b]                           # (3,H,W)
 
         # 前景：乘以前景 mask 和 conf
-        fg_weight = fg * w_conf
-        fg_loss = (diff_b * fg_weight).sum() / (fg_weight.sum() * C + eps)
-
-        # 背景：同样乘 conf，权重再缩小一点
-        bg_weight = bg * w_conf
-        bg_loss = (diff_b * bg_weight).sum() / (bg_weight.sum() * C + eps)
+        fg_loss = (diff_b * fg).sum() / (fg.sum() * C + eps)
+        bg_loss = (diff_b * bg).sum() / (bg.sum() * C + eps)
 
         total_loss = total_loss + (1.0 * fg_loss + 0.1 * bg_loss)
 
@@ -132,20 +130,20 @@ def main():
     dataset = ZJUViewSynthDataset(
         ZJU_ROOT,
         ["CoreView_390"],
-        num_src_views=1,   # 先用 1 视角调通；以后可以改成 2、3
+        num_src_views=8,   # 先用 1 视角调通；以后可以改成 2、3
     )
 
     loader = DataLoader(
         dataset,
-        batch_size=2,
+        batch_size=12,
         shuffle=True,
-        num_workers=0,     # Windows 先用 0，稳定了再加
+        num_workers=4,     # Windows 先用 0，稳定了再加
         pin_memory=True,
     )
 
     # 2) 模型 & 优化器
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SimpleViewDecoder().to(device)
+    model = BiggerViewDecoder().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
     num_epochs = 30
@@ -175,10 +173,14 @@ def main():
                 tgt_depth_conf = F.interpolate(
                     tgt_depth_conf, size=(H, W),
                     mode="bilinear", align_corners=False
+                    tgt_depth=F.interpolate(
+                        tgt_depth, size=(H, W), mode="nearest")
+                    tgt_conf=F.interpolate(
+                        tgt_conf,  size=(H, W), mode="nearest")
                 )
 
             # --- 前景加权 L1 损失 + depth_conf 权重 ---
-            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf)
+            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_conf)
 
             # debug：看一下输出范围（只在 epoch 0 的前几步看一下）
             if epoch == 0 and step < 3:
