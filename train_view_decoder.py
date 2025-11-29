@@ -119,7 +119,7 @@ def main():
 
     loader = DataLoader(
         dataset,
-        batch_size=5,      # 16G 显存 + 我们这个小 UNet，batch=1 足够；
+        batch_size=4,      # 16G 显存 + 我们这个小 UNet，batch=1 足够；
                            # 后面想提速再调大
         shuffle=True,
         num_workers=2,     # Windows 建议先 0，稳定了再改
