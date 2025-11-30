@@ -1,227 +1,214 @@
 # train_view_decoder.py
+
 import os
+import numpy as np
+from PIL import Image
 
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from torchvision.utils import save_image
 
 from zju_dataset_view import ZJUViewSynthDataset
-from view_decoder import DepthAwareViewDecoder
+from view_decoder import SimpleViewDecoder
 
-# ----------------- 一些简单的超参数（按需改） -----------------
-# ZJU Mocap 数据路径（保持和你之前的一致，必要时自己改）
+
+# 数据根目录（按你自己的路径来）
 ZJU_ROOT = r"F:\datasets\ZJU_MoCap\data\zju_mocap"
-SUBJECT = "CoreView_387"
-
-BATCH_SIZE = 4
-NUM_WORKERS = 4
-EPOCHS = 10
-
-NUM_SRC_VIEWS = 3
-FRAME_SUBSAMPLE = 2
-
-OUT_DIR = "runs/view_decoder_depthaware"
-CKPT_DIR = os.path.join(OUT_DIR, "ckpts")
-DEBUG_DIR = os.path.join(OUT_DIR, "debug")
-DEBUG_EVERY = 200  # 每多少 step 存一次 debug 图，-1 表示不存
 
 
-def ensure_dir(path: str):
-    if not os.path.exists(path):
-        os.makedirs(path, exist_ok=True)
-
-
-@torch.no_grad()
-def save_debug(pred: torch.Tensor,
-               tgt: torch.Tensor,
-               epoch: int,
-               step: int,
-               out_dir: str):
+# -------- 可视化：把预测图做对比度拉伸后存下来 --------
+def save_debug(pred, tgt, step, out_dir="debug_viewdec"):
     """
-    保存 pred|tgt 拼接图方便肉眼观察。
-    pred / tgt: (B,3,H,W)
+    pred, tgt: (B,3,H,W)，数值在 [0,1] 左右
+    对 pred 做自适应归一化（按当前 batch 的 min/max 线性拉伸到 0~1），
+    避免看起来全是“黑板”。
     """
-    ensure_dir(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
 
-    pred0 = pred[0].clamp(0, 1)
-    tgt0 = tgt[0].clamp(0, 1)
+    # 这里只看第 0 个样本
+    p = pred[0].detach().cpu()  # (3,H,W)
+    t = tgt[0].detach().cpu()   # (3,H,W)
 
-    cat = torch.cat([pred0, tgt0], dim=-1)  # (3,H,2W)
-    save_path = os.path.join(out_dir, f"ep{epoch:02d}_st{step:05d}.png")
-    save_image(cat, save_path)
-    print(f"[debug] saved {save_path}")
+    # 转成 (H,W,3)
+    p = p.permute(1, 2, 0).numpy()
+    t = t.permute(1, 2, 0).numpy()
+
+    # 对 pred 做对比度拉伸
+    p_min, p_max = p.min(), p.max()
+    if p_max > p_min:
+        p_norm = (p - p_min) / (p_max - p_min)
+    else:
+        p_norm = np.zeros_like(p)
+
+    p_norm = np.clip(p_norm, 0.0, 1.0)
+    t_norm = np.clip(t, 0.0, 1.0)
+
+    Image.fromarray((p_norm * 255).astype(np.uint8)).save(
+        os.path.join(out_dir, f"pred_step{step:05d}.png")
+    )
+    Image.fromarray((t_norm * 255).astype(np.uint8)).save(
+        os.path.join(out_dir, f"tgt_step{step:05d}.png")
+    )
 
 
-def compute_fg_bg_loss(pred: torch.Tensor,
-                       tgt_rgb: torch.Tensor,
-                       tgt_depth: torch.Tensor,
-                       tgt_conf: torch.Tensor,
-                       fg_percent: float = 0.3,
-                       bg_weight: float = 0.1):
+# -------- 损失函数：前景高权重、背景低权重 + depth conf --------
+def compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_conf=None):
     """
-    带「前景偏置」的 L1：
+    pred, tgt_img: (B,3,H,W)，[0,1]
+    tgt_depth: (B,1,Hd,Wd)，>0 表示有几何，0 表示无效
+    tgt_conf:  (B,1,Hd,Wd)，原始 VGGT depth_conf，可选
 
-    pred:      (B,3,H,W)
-    tgt_rgb:   (B,3,H,W)
-    tgt_depth: (B,1,Hd,Wd)
-    tgt_conf:  (B,1,Hd,Wd)
+    做法：
+      1. 先把 depth / conf 插值到和 pred 一样的分辨率；
+      2. 有效像素：depth>0；
+      3. 在 valid depth 里，按“越近越像前景”的直觉，取前 30% 的近距离像素当前景；
+      4. 前景 L1 权重 = 1.0，背景 L1 权重 = 0.1；
+      5. 如果提供 conf，则作为额外权重，用 min-max 归一化。
     """
+    device = pred.device
     B, C, H, W = pred.shape
-    _, _, Hd, Wd = tgt_depth.shape
 
+    # L1 差值
+    diff = (pred - tgt_img).abs()  # (B,3,H,W)
+
+    depth = tgt_depth
+    conf = tgt_conf
+
+    Hd, Wd = depth.shape[-2:]
     if (Hd, Wd) != (H, W):
-        tgt_depth = F.interpolate(tgt_depth, size=(H, W), mode="nearest")
-        tgt_conf = F.interpolate(tgt_conf, size=(H, W), mode="nearest")
+        depth = F.interpolate(depth, size=(H, W), mode="nearest")
+        if conf is not None:
+            conf = F.interpolate(conf, size=(H, W),
+                                 mode="bilinear", align_corners=False)
 
-    diff = torch.abs(pred - tgt_rgb)  # (B,3,H,W)
-
+    total_loss = torch.tensor(0.0, device=device)
     eps = 1e-6
-    total_fg = pred.new_tensor(0.0)
-    total_bg = pred.new_tensor(0.0)
 
     for b in range(B):
-        depth_b = tgt_depth[b, 0]  # (H,W)
-        conf_b = tgt_conf[b, 0]    # (H,W)
+        depth_b = depth[b, 0]  # (H,W)
+        if conf is not None:
+            conf_b = conf[b, 0]  # (H,W)
+        else:
+            conf_b = torch.ones_like(depth_b)
 
-        valid = (depth_b > 0) & (conf_b > 0.0)
+        valid = depth_b > 0
         if valid.sum() == 0:
-            # 所有 depth 都无效 => 普通 L1
-            total_fg = total_fg + diff[b].mean()
+            # 没有几何信息，就退化成普通 L1
+            total_loss = total_loss + diff[b].mean()
             continue
 
         depth_valid = depth_b[valid]
         d_min = depth_valid.min()
         d_max = depth_valid.max()
-        thresh = d_min + fg_percent * (d_max - d_min + eps)
 
+        # 最近 30% 当前景
+        thresh = d_min + 0.3 * (d_max - d_min)
         fg_mask = (depth_b <= thresh) & valid
         bg_mask = valid & (~fg_mask)
 
-        fg_mask_f = fg_mask.float().unsqueeze(0)  # (1,H,W)
-        bg_mask_f = bg_mask.float().unsqueeze(0)
+        # conf 做一次 min-max 归一化
+        conf_norm = conf_b.clone()
+        conf_valid = conf_norm[valid]
+        if conf_valid.numel() > 0:
+            c_min = conf_valid.min()
+            c_max = conf_valid.max()
+            if c_max > c_min:
+                conf_norm = (conf_norm - c_min) / (c_max - c_min)
+            else:
+                conf_norm = torch.ones_like(conf_norm)
+        else:
+            conf_norm = torch.ones_like(conf_norm)
+
+        fg = fg_mask.float().unsqueeze(0) * conf_norm.unsqueeze(0)  # (1,H,W)
+        bg = bg_mask.float().unsqueeze(0) * conf_norm.unsqueeze(0)  # (1,H,W)
 
         diff_b = diff[b]  # (3,H,W)
 
-        fg_sum = (diff_b * fg_mask_f).sum()
-        fg_norm = fg_mask_f.sum() * C + eps
-        fg_loss = fg_sum / fg_norm
+        fg_loss = (diff_b * fg).sum() / (fg.sum() * C + eps)
+        bg_loss = (diff_b * bg).sum() / (bg.sum() * C + eps)
 
-        bg_sum = (diff_b * bg_mask_f).sum()
-        bg_norm = bg_mask_f.sum() * C + eps
-        bg_loss = bg_sum / bg_norm
+        total_loss = total_loss + (1.0 * fg_loss + 0.1 * bg_loss)
 
-        total_fg = total_fg + fg_loss
-        total_bg = total_bg + bg_loss
-
-    total_fg = total_fg / B
-    total_bg = total_bg / B
-    total = total_fg + bg_weight * total_bg
-    return total, total_fg, total_bg
+    return total_loss / B
 
 
 def main():
-    ensure_dir(OUT_DIR)
-    ensure_dir(CKPT_DIR)
-    ensure_dir(DEBUG_DIR)
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"[info] device = {device}")
-
-    # ----------------- Dataset & DataLoader -----------------
+    # 1) Dataset & DataLoader
     dataset = ZJUViewSynthDataset(
         root=ZJU_ROOT,
-        subject=SUBJECT,
-        num_src_views=NUM_SRC_VIEWS,
-        frame_subsample=FRAME_SUBSAMPLE,
+        seq_names=["CoreView_390"],
+        num_src_views=4,
+        frame_subsample=1,
     )
     print(f"[ZJUViewSynthDataset] total samples: {len(dataset)}")
 
     loader = DataLoader(
         dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=4,    # 16G 显存先用 1，稳一点；后面你可以自己往上调
         shuffle=True,
-        num_workers=NUM_WORKERS,
-        pin_memory=(device == "cuda"),
-        drop_last=True,
+        num_workers=4,   # Windows 上 0 最省心
+        pin_memory=True,
     )
 
-    # ----------------- Model & Optimizer -----------------
-    model = DepthAwareViewDecoder(in_ch=7, base_ch=32).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+    # 2) 模型 & 优化器
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[info] device = {device}")
 
-    use_amp = device == "cuda"
-    if use_amp:
-        scaler = torch.amp.GradScaler("cuda")
-    else:
-        scaler = None
+    model = SimpleViewDecoder().to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-4)
 
+    num_epochs = 150
     global_step = 0
-    for epoch in range(EPOCHS):
+
+    for epoch in range(num_epochs):
         model.train()
-        running_l1 = 0.0
+        running_loss = 0.0
 
         for step, batch in enumerate(loader):
-            global_step += 1
+            src_imgs = batch["src_imgs"].to(device)          # (B,S,3,H,W)
+            src_depth = batch["src_depth"].to(device)        # (B,S,1,Hd,Wd)
+            src_pointmap = batch["src_pointmap"].to(device)  # (B,S,3,Hd,Wd)
 
-            src_imgs = batch["src_imgs"].to(device)           # (B,S,3,H,W)
-            src_depth = batch["src_depth"].to(device)         # (B,S,1,Hd,Wd)
-            src_conf = batch["src_depth_conf"].to(device)     # (B,S,1,Hd,Wd)
-            src_pointmap = batch["src_pointmap"].to(device)   # (B,S,3,Hd,Wd)
+            tgt_img = batch["tgt_img"].to(device)            # (B,3,H,W)
+            tgt_depth = batch["tgt_depth"].to(device)        # (B,1,Hd,Wd)
+            tgt_depth_conf = batch["tgt_depth_conf"].to(device)  # (B,1,Hd,Wd)
 
-            tgt_img = batch["tgt_img"].to(device)             # (B,3,H,W)
-            tgt_depth = batch["tgt_depth"].to(device)         # (B,1,Hd,Wd)
-            tgt_conf = batch["tgt_conf"].to(device)           # (B,1,Hd,Wd)
+            pred = model(src_imgs, src_depth, src_pointmap)  # (B,3,H,W)
 
-            optimizer.zero_grad(set_to_none=True)
+            # --- 前景加权 L1 损失 ---
+            loss = compute_fg_bg_loss(pred, tgt_img, tgt_depth, tgt_depth_conf)
 
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=torch.float16):
-                    pred = model(src_imgs, src_depth, src_pointmap, src_conf)
-                    loss, loss_fg, loss_bg = compute_fg_bg_loss(
-                        pred, tgt_img, tgt_depth, tgt_conf
-                    )
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                pred = model(src_imgs, src_depth, src_pointmap, src_conf)
-                loss, loss_fg, loss_bg = compute_fg_bg_loss(
-                    pred, tgt_img, tgt_depth, tgt_conf
+            # debug：看一下输出范围
+            if epoch == 0 and step < 3:
+                print(
+                    f"[debug] step {step} "
+                    f"pred range=({pred.min().item():.4f}, {pred.max().item():.4f}), "
+                    f"tgt range=({tgt_img.min().item():.4f}, {tgt_img.max().item():.4f})"
                 )
-                loss.backward()
-                optimizer.step()
 
-            # 监控一个简单的整体 L1
-            with torch.no_grad():
-                l1_val = torch.mean(torch.abs(pred - tgt_img)).item()
-            running_l1 += l1_val
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+            running_loss += loss.item()
 
             if (step + 1) % 10 == 0:
-                avg_l1 = running_l1 / 10.0
                 print(
-                    f"Epoch {epoch:02d} | "
-                    f"Step {step+1:04d}/{len(loader):04d} "
-                    f"L1={avg_l1:.4f} "
-                    f"(fg={loss_fg.item():.4f}, bg={loss_bg.item():.4f})"
+                    f"Epoch {epoch:02d} | Step {step+1:04d}/{len(loader):04d} "
+                    f"L1={loss.item():.4f}"
                 )
-                running_l1 = 0.0
 
-            if DEBUG_EVERY > 0 and (global_step % DEBUG_EVERY == 0):
-                save_debug(pred.detach(), tgt_img,
-                           epoch, global_step, DEBUG_DIR)
+            if global_step % 200 == 0:
+                save_debug(pred, tgt_img, global_step)
 
-        # 每个 epoch 末尾存一次 ckpt
-        ckpt_path = os.path.join(CKPT_DIR, f"model_ep{epoch+1:02d}.pth")
-        torch.save(
-            {
-                "epoch": epoch,
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-            },
-            ckpt_path,
-        )
-        print(f"[info] saved ckpt to {ckpt_path}")
+            global_step += 1
+
+        mean_loss = running_loss / max(len(loader), 1)
+        print(f"[Epoch {epoch:02d}] mean loss = {mean_loss:.4f}")
+
+    os.makedirs("checkpoints_view_decoder", exist_ok=True)
+    torch.save(model.state_dict(),
+               "checkpoints_view_decoder/viewdec_final.pth")
 
 
 if __name__ == "__main__":
