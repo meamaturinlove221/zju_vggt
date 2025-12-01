@@ -10,45 +10,44 @@ import torch.nn.functional as F
 import numpy as np
 from PIL import Image
 
-# 你本地的 ZJU 数据路径
+# 按你之前的路径来
 ZJU_ROOT = r"F:\datasets\ZJU_MoCap\data\zju_mocap"
 
 
-# ----------------- 可视化函数 -----------------
 def save_debug(pred, tgt, step, out_dir="debug_viewdec"):
     """
-    把当前 batch 中第 1 张样本的预测 / GT 存成 png，方便肉眼看效果。
+    把当前 batch 中第一个样本的预测 / GT 存成 png，方便肉眼看效果。
 
     pred: (B, 3, H, W)
     tgt:  (B, 3, H, W)
     """
     os.makedirs(out_dir, exist_ok=True)
 
-    pred = pred.detach().cpu().clamp(0, 1)[0]  # (3,H,W)
-    tgt = tgt.detach().cpu().clamp(0, 1)[0]
+    pred_1 = pred.detach().cpu().clamp(0, 1)[0]  # (3,H,W)
+    tgt_1 = tgt.detach().cpu().clamp(0, 1)[0]
 
-    pred_img = (pred * 255).permute(1, 2, 0).byte().numpy()  # (H,W,3) uint8
-    tgt_img = (tgt * 255).permute(1, 2, 0).byte().numpy()
+    pred_img = (pred_1 * 255).permute(1, 2, 0).byte().numpy()  # (H,W,3) uint8
+    tgt_img = (tgt_1 * 255).permute(1, 2, 0).byte().numpy()
 
+    # 单张
     Image.fromarray(pred_img).save(
         os.path.join(out_dir, f"pred_step{step:06d}.png"))
     Image.fromarray(tgt_img).save(
         os.path.join(out_dir, f"tgt_step{step:06d}.png"))
 
-    # 额外拼一张对比图
+    # 拼接一张对比图
     cat = np.concatenate([pred_img, tgt_img], axis=1)
     Image.fromarray(cat).save(os.path.join(out_dir, f"cat_step{step:06d}.png"))
 
 
-# ----------------- 训练主函数 -----------------
 def main():
     # 1) 构建数据集 & DataLoader
     #
-    # 现在的 ZJUViewSynthDataset 用的是 seq_names，而不是 split
-    # 你可以先只训一个序列，比如 CoreView_390
+    # 注意：这里用的是你刚刚贴出来的 __init__ 签名：
+    #   ZJUViewSynthDataset(root, seq_names, num_src_views=3, frame_subsample=1)
     seq_names = [
         "CoreView_390",
-        # 想多训几个就往这里加，比如：
+        # 以后你想加别的序列，只需要继续往这里 append 名字
         # "CoreView_377",
         # "CoreView_386",
     ]
@@ -56,9 +55,8 @@ def main():
     dataset = ZJUViewSynthDataset(
         root=ZJU_ROOT,
         seq_names=seq_names,
-        num_src_views=3,     # 每个样本用多少 source view
-        target_view=0,       # 把哪个 camera 当 target view
-        frame_subsample=1,   # 每多少帧取一帧，1 表示全取
+        num_src_views=3,
+        frame_subsample=1,
     )
 
     loader = DataLoader(
@@ -94,14 +92,15 @@ def main():
         epoch_loss = 0.0
 
         for step, batch in enumerate(loader):
-            src_imgs = batch["src_imgs"].to(device)    # (B,S,3,H,W)
-            src_depth = batch["src_depth"].to(device)  # (B,S,1,H,W)
-            tgt_img = batch["tgt_img"].to(device)      # (B,3,H,W)
+            # 来自你 Dataset 的 key，和你贴的一致
+            src_imgs = batch["src_imgs"].to(device)       # (B,S,3,H,W)
+            src_depth = batch["src_depth"].to(device)      # (B,S,1,Hd,Wd)
+            tgt_img = batch["tgt_img"].to(device)        # (B,3,H,W)
 
             optimizer.zero_grad()
 
-            # 当前版本 SimpleViewDecoder 只返回 RGB
-            pred = model(src_imgs, src_depth)          # (B,3,H,W)
+            # 注意：现在的 SimpleViewDecoder 只返回 RGB
+            pred = model(src_imgs, src_depth)              # (B,3,H,W)
 
             loss = F.l1_loss(pred, tgt_img)
 
@@ -134,12 +133,11 @@ def main():
             epochs_no_improve += 1
             print(f"  -> loss 没明显下降 (no_improve = {epochs_no_improve})")
 
-            # 想要 early stop 的话可以把下面解开
+            # 想要 simple early stop 可以打开这里
             # if epochs_no_improve >= max_patience:
             #     print("  -> 连续几轮没变好，认为基本收敛，可以停了")
             #     break
 
 
 if __name__ == "__main__":
-    # Windows 下 DataLoader 默认就是 spawn，一般不用手动设
     main()
