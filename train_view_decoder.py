@@ -92,6 +92,7 @@ def main():
         num_workers=4,
         pin_memory=True,
     )
+    print(f"[info] num_batches per epoch = {len(loader)}")
 
     # ---------- 2) 模型 & 优化器 ----------
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -153,6 +154,13 @@ def main():
 
             global_step += 1
             epoch_loss += loss.item()
+
+            # 增加log打点
+            if global_step % 10 == 0:
+                print(
+                    f"[epoch {epoch:02d} step {global_step:06d} (inner {step:04d})] "
+                    f"loss={loss.item():.4f}"
+                )
 
             if global_step % 200 == 0:
                 print(

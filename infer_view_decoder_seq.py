@@ -31,7 +31,7 @@ SEQ_NAMES = [
 ]
 
 # 换成你实际训练出的 best checkpoint
-CKPT_PATH = r"ckpts/viewdec_best_epoch00.pth"
+CKPT_PATH = r"ckpts_geom_percep\viewdec_geom_best_epoch02.pth"
 
 OUT_NAIVE = "view_decoder_vis_naive"
 OUT_RAW = "view_decoder_vis_raw"
@@ -76,7 +76,7 @@ def main():
     model.eval()
 
     # conf 压制的指数，越大鬼影越淡（可以自己试 1.0 / 2.0 / 3.0）
-    gamma = 2.0
+    gamma = 3.0
 
     # ---------- 3) 逐帧推理 & 存图 ----------
     with torch.no_grad():
