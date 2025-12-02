@@ -170,6 +170,15 @@ def main():
                     f"percep={loss_percep.item():.4f}, "
                     f"conf_reg={conf_reg.item():.4f})"
                 )
+                pr_min = float(pred_rgb.min().item())
+                pr_max = float(pred_rgb.max().item())
+                tg_min = float(tgt_img.min().item())
+                tg_max = float(tgt_img.max().item())
+                print(
+                    f"[debug] step {global_step} "
+                    f"pred range=({pr_min:.4f}, {pr_max:.4f}), "
+                    f"tgt range=({tg_min:.4f}, {tg_max:.4f})"
+                )
 
                 save_debug(pred_rgb, tgt_img, global_step,
                            out_dir="debug_viewdec")
