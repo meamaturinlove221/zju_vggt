@@ -5,15 +5,39 @@ import numpy as np
 from PIL import Image
 
 import torch
+import torch.nn as nn
+from torchvision.models import vgg16
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from zju_dataset_view import ZJUViewSynthDataset
-from view_decoder import SimpleViewDecoder   # 这里默认是我们之前写的 "输出 rgb + conf" 那个版本
+from view_decoder import GeomViewDecoder
 
 
 # ====== 你本地 ZJU 数据路径 ======
 ZJU_ROOT = r"F:\datasets\ZJU_MoCap\data\zju_mocap"
+
+
+class VGGPerceptualLoss(nn.Module):
+    """
+    一个简单的感知损失：用 VGG16 前几层特征做 L1。
+    只用来度量纹理/结构，不参与训练。
+    """
+
+    def __init__(self):
+        super().__init__()
+        # 新版 torchvision 用 weights="DEFAULT"，老版用 pretrained=True 也行
+        vgg = vgg16(weights="DEFAULT").features
+        # 取到 relu3_3 左右，足够 low-level 纹理
+        self.slice = nn.Sequential(*list(vgg.children())[:16])
+        for p in self.slice.parameters():
+            p.requires_grad = False
+
+    def forward(self, pred, target):
+        # pred, target: (B,3,H,W), 范围 [0,1]
+        feat_p = self.slice(pred)
+        feat_t = self.slice(target)
+        return F.l1_loss(feat_p, feat_t)
 
 
 # ====== 可视化函数：存训练过程中的 debug 图 ======
@@ -71,7 +95,10 @@ def main():
 
     # ---------- 2) 模型 & 优化器 ----------
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SimpleViewDecoder().to(device)
+    model = GeomViewDecoder().to(device)
+
+    percep_loss_fn = VGGPerceptualLoss().to(device)
+    lambda_percep = 0.05  # 先用一个保守权重，后面可调大到 0.1
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -98,25 +125,28 @@ def main():
 
         for step, batch in enumerate(loader):
             # 来自你 Dataset 的 key
-            src_imgs = batch["src_imgs"].to(device)     # (B,S,3,H,W)
-            src_depth = batch["src_depth"].to(device)    # (B,S,1,Hd,Wd)
-            tgt_img = batch["tgt_img"].to(device)      # (B,3,H,W)
+            src_imgs = batch["src_imgs"].to(device)          # (B,S,3,H,W)
+            src_depth = batch["src_depth"].to(device)        # (B,S,1,Hd,Wd)
+            src_depth_conf = batch["src_depth_conf"].to(
+                device)  # (B,S,1,Hd,Wd)
+            src_pointmap = batch["src_pointmap"].to(device)  # (B,S,3,Hd,Wd)
+            tgt_img = batch["tgt_img"].to(device)            # (B,3,H,W)
 
             optimizer.zero_grad()
-
-            # 关键：SimpleViewDecoder 现在返回 (rgb, conf)
             pred_rgb, pred_conf = model(
-                src_imgs, src_depth)  # (B,3,H,W), (B,1,H,W)
+                src_imgs, src_depth, src_depth_conf, src_pointmap
+            )  # (B,3,H,W), (B,1,H,W)
 
             # 1) 重建误差：对 RGB 做 L1
             recon_loss = F.l1_loss(pred_rgb, tgt_img)
 
-            # 2) confidence 正则：惩罚“犹豫不决”的 0.5
-            # 对 p ∈ [0,1], p*(1-p) 在 p=0.5 时最大, 在 0 或 1 时为 0
-            # -> 鼓励网络把 conf 推向 0 或 1，而不是一坨 0.5 灰黑不清的像素
+            # 2) 感知损失：鼓励结构/纹理对齐
+            loss_percep = percep_loss_fn(pred_rgb, tgt_img)
+
+            # 3) confidence 正则：惩罚 0.5
             conf_reg = (pred_conf * (1.0 - pred_conf)).mean()
 
-            loss = recon_loss + lambda_conf * conf_reg
+            loss = recon_loss + lambda_conf * conf_reg + lambda_percep * loss_percep
 
             loss.backward()
             optimizer.step()
@@ -128,8 +158,11 @@ def main():
                 print(
                     f"[epoch {epoch:02d} step {global_step:06d}] "
                     f"loss = {loss.item():.4f} "
-                    f"(recon={recon_loss.item():.4f}, conf_reg={conf_reg.item():.4f})"
+                    f"(recon={recon_loss.item():.4f}, "
+                    f"percep={loss_percep.item():.4f}, "
+                    f"conf_reg={conf_reg.item():.4f})"
                 )
+
                 save_debug(pred_rgb, tgt_img, global_step,
                            out_dir="debug_viewdec")
 

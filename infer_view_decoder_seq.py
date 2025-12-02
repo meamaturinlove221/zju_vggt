@@ -20,7 +20,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from zju_dataset_view import ZJUViewSynthDataset
-from view_decoder import SimpleViewDecoder
+from view_decoder import GeomViewDecoder
 from train_view_decoder import ZJU_ROOT  # 直接复用路径常量
 
 
@@ -70,8 +70,7 @@ def main():
 
     # ---------- 2) 模型 & checkpoint ----------
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SimpleViewDecoder().to(device)
-
+    model = GeomViewDecoder().to(device)
     state = torch.load(CKPT_PATH, map_location=device)
     model.load_state_dict(state)
     model.eval()
@@ -82,13 +81,15 @@ def main():
     # ---------- 3) 逐帧推理 & 存图 ----------
     with torch.no_grad():
         for idx, batch in enumerate(loader):
-            src_imgs = batch["src_imgs"].to(device)    # (1,S,3,H,W)
-            src_depth = batch["src_depth"].to(device)   # (1,S,1,Hd,Wd)
-            tgt_img = batch["tgt_img"].to(device)     # (1,3,H,W)
+            src_imgs = batch["src_imgs"].to(device)
+            src_depth = batch["src_depth"].to(device)
+            src_depth_conf = batch["src_depth_conf"].to(device)
+            src_pointmap = batch["src_pointmap"].to(device)
+            tgt_img = batch["tgt_img"].to(device)
 
-            # 模型输出 rgb + conf
             pred_rgb, pred_conf = model(
-                src_imgs, src_depth)   # (1,3,H,W), (1,1,H,W)
+                src_imgs, src_depth, src_depth_conf, src_pointmap
+            )
 
             # 1) 纯预测（不考虑 conf）
             pred_naive = tensor_to_img(pred_rgb[0])            # (H,W,3)
