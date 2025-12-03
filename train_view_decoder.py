@@ -107,7 +107,7 @@ def main():
         weight_decay=1e-4,
     )
 
-    num_epochs = 150
+    num_epochs = 1500
     os.makedirs("ckpts", exist_ok=True)
     best_mean_loss = float("inf")
     global_step = 0
