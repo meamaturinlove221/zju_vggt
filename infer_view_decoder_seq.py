@@ -31,7 +31,7 @@ SEQ_NAMES = [
 ]
 
 # 换成你实际训练出的 best checkpoint
-CKPT_PATH = r"ckpts_geom_percep\viewdec_geom_best_epoch02.pth"
+CKPT_PATH = r"ckpts\viewdec_best_epoch02.pth"
 
 OUT_NAIVE = "view_decoder_vis_naive"
 OUT_RAW = "view_decoder_vis_raw"
@@ -71,6 +71,7 @@ def main():
     # ---------- 2) 模型 & checkpoint ----------
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = GeomViewDecoder().to(device)
+    print(">>> Using checkpoint:", CKPT_PATH)
     state = torch.load(CKPT_PATH, map_location=device)
     model.load_state_dict(state)
     model.eval()
